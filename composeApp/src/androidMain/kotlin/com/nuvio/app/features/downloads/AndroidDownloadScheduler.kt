@@ -160,7 +160,7 @@ internal class AndroidDownloadScheduler(val context: Context) {
                 updateActive(transfer, persist = true) { it.copy(validator = validator, item = it.item.copy(totalBytes = total)) }
                 Unit
             }
-            val onTransferProgress = { bytes: Long, total: Long? ->
+            val onTransferProgress: (Long, Long?) -> Unit = { bytes, total ->
                 val now = SystemClock.elapsedRealtime()
                 val isFinal = total != null && bytes == total
                 val shouldPersist = isFinal || now - lastPersistAt >= PERSIST_INTERVAL_MS

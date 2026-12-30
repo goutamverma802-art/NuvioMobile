@@ -56,9 +56,9 @@ jobs:
         run: |
           if [ -n "$PR_NUMBER" ] && [ -f /tmp/build.log ]; then
             {
-              echo '### Build failure tail'
+              echo '### Build failure summary'
               echo '```text'
-              tail -n 100 /tmp/build.log
+              grep -n -E '^e:|FAILURE:|> Task .* FAILED|Compilation error' /tmp/build.log | head -n 80
               echo '```'
             } > /tmp/comment.md
             gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body-file /tmp/comment.md
