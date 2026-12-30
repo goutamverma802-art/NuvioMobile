@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 concurrency:
   group: pr-full-debug-build-${{ github.event.pull_request.number || github.ref }}
@@ -42,13 +43,37 @@ jobs:
             touch local.properties
           fi
 
-      - name: Build fullDebug APK
-        run: ./gradlew :androidApp:assembleFullDebug -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore --stacktrace
+      - name: Build fullRelease APKs
+        run: |
+          set -o pipefail
+          ./gradlew :androidApp:assembleFullRelease \
+            -Pnuvio.android.distribution=full \
+            -Pnuvio.ios.distribution=appstore \
+            -PreleaseMinifyEnabled=false \
+            -Dorg.gradle.jvmargs="-Xmx6144M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=1024m" \
+            -Dkotlin.daemon.jvmargs="-Xmx3072M" \
+            --no-daemon --stacktrace 2>&1 | tee /tmp/build.log
 
-      - name: Upload fullDebug APK
+      - name: Post failure log tail
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -n "$PR_NUMBER" ] && [ -f /tmp/build.log ]; then
+            {
+              echo '### Build failure summary'
+              echo '```text'
+              grep -n -E '^e:|FAILURE:|> Task .* FAILED|Compilation error' /tmp/build.log | head -n 80
+              echo '```'
+            } > /tmp/comment.md
+            gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body-file /tmp/comment.md
+          fi
+
+      - name: Upload fullRelease APKs
         uses: actions/upload-artifact@v7
         with:
-          path: androidApp/build/outputs/apk/full/debug/androidApp-full-debug.apk
-          archive: false
+          name: nuvio2-full-release-apks
+          path: androidApp/build/outputs/apk/full/release/*.apk
           if-no-files-found: error
           retention-days: 7

@@ -43,10 +43,17 @@ internal class AndroidDownloadStore(private val directory: File) {
     fun update(
         fileName: String,
         generation: String,
+        persist: Boolean = true,
         transform: (AndroidDownloadTransfer) -> AndroidDownloadTransfer,
     ): AndroidDownloadTransfer? = synchronized(lock) {
         val current = get(fileName)?.takeIf { it.generation == generation } ?: return@synchronized null
-        transform(current).also(::save)
+        val updated = transform(current)
+        if (persist) {
+            save(updated)
+        } else {
+            state.value = state.value + (updated.item.fileName to updated)
+        }
+        updated
     }
 
     fun remove(fileName: String) = synchronized(lock) {

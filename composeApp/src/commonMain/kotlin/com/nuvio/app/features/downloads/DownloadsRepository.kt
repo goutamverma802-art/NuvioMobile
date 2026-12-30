@@ -24,7 +24,12 @@ object DownloadsRepository {
     private val _hasUnseenCompleted = MutableStateFlow(false)
     val hasUnseenCompleted: StateFlow<Boolean> = _hasUnseenCompleted.asStateFlow()
 
+    private const val UI_PROGRESS_THROTTLE_MS = 250L
+    private const val PERSIST_THROTTLE_MS = 1_000L
+
     private val activeHandles = mutableMapOf<String, DownloadsTaskHandle>()
+    private val lastUiProgressById = mutableMapOf<String, Long>()
+    private val lastPersistById = mutableMapOf<String, Long>()
     private var hasLoaded = false
     private var nextDownloadOrdinal = 0L
 
@@ -44,6 +49,8 @@ object DownloadsRepository {
     fun clearLocalState() {
         activeHandles.values.forEach(DownloadsTaskHandle::cancel)
         activeHandles.clear()
+        lastUiProgressById.clear()
+        lastPersistById.clear()
         hasLoaded = false
         _hasUnseenCompleted.value = false
         _uiState.value = DownloadsUiState()
@@ -245,6 +252,8 @@ object DownloadsRepository {
         if (item.status != DownloadStatus.Downloading) return
 
         activeHandles.remove(downloadId)?.cancel()
+        lastUiProgressById.remove(downloadId)
+        lastPersistById.remove(downloadId)
         mutateItem(downloadId) { current ->
             current.copy(
                 status = DownloadStatus.Paused,
@@ -306,6 +315,8 @@ object DownloadsRepository {
         val item = _uiState.value.items.firstOrNull { it.id == downloadId } ?: return
 
         activeHandles.remove(downloadId)?.cancel()
+        lastUiProgressById.remove(downloadId)
+        lastPersistById.remove(downloadId)
         DownloadsPlatformDownloader.removeFile(playableLocalFileUri(item) ?: item.localFileUri)
         DownloadsPlatformDownloader.removePartialFile(item.fileName)
 
@@ -350,14 +361,29 @@ object DownloadsRepository {
         val handle = DownloadsPlatformDownloader.start(
             request = request,
             onProgress = { downloadedBytes, totalBytes ->
-                mutateItem(item.id) { current ->
+                val now = DownloadsClock.nowEpochMs()
+                val isComplete = totalBytes != null && totalBytes > 0L && downloadedBytes >= totalBytes
+                val lastUi = lastUiProgressById[item.id] ?: 0L
+                val lastPersist = lastPersistById[item.id] ?: 0L
+                val shouldPersist = isComplete || now - lastPersist >= PERSIST_THROTTLE_MS
+                val shouldPublish = shouldPersist || now - lastUi >= UI_PROGRESS_THROTTLE_MS
+                if (!shouldPublish) return@start
+                lastUiProgressById[item.id] = now
+                if (shouldPersist) {
+                    lastPersistById[item.id] = now
+                }
+                mutateItem(
+                    downloadId = item.id,
+                    shouldPersist = shouldPersist,
+                    notifyLiveStatus = shouldPersist,
+                ) { current ->
                     if (current.status != DownloadStatus.Downloading) {
                         current
                     } else {
                         current.copy(
                             downloadedBytes = downloadedBytes.coerceAtLeast(0L),
                             totalBytes = totalBytes?.takeIf { it > 0L },
-                            updatedAtEpochMs = DownloadsClock.nowEpochMs(),
+                            updatedAtEpochMs = now,
                             errorMessage = null,
                         )
                     }
@@ -365,7 +391,9 @@ object DownloadsRepository {
             },
             onSuccess = { localFileUri, totalBytes ->
                 activeHandles.remove(item.id)
-                mutateItem(item.id) { current ->
+                lastUiProgressById.remove(item.id)
+                lastPersistById.remove(item.id)
+                mutateItem(item.id, shouldPersist = true, notifyLiveStatus = true) { current ->
                     if (current.status != DownloadStatus.Downloading) return@mutateItem current
                     current.copy(
                         status = DownloadStatus.Completed,
@@ -383,7 +411,9 @@ object DownloadsRepository {
             },
             onFailure = { message ->
                 activeHandles.remove(item.id)
-                mutateItem(item.id) { current ->
+                lastUiProgressById.remove(item.id)
+                lastPersistById.remove(item.id)
+                mutateItem(item.id, shouldPersist = true, notifyLiveStatus = true) { current ->
                     if (current.status != DownloadStatus.Downloading) {
                         current
                     } else {
@@ -397,7 +427,9 @@ object DownloadsRepository {
             },
             onPaused = {
                 activeHandles.remove(item.id)
-                mutateItem(item.id) { current ->
+                lastUiProgressById.remove(item.id)
+                lastPersistById.remove(item.id)
+                mutateItem(item.id, shouldPersist = true, notifyLiveStatus = true) { current ->
                     if (current.status != DownloadStatus.Downloading) return@mutateItem current
                     current.copy(status = DownloadStatus.Paused, errorMessage = null)
                 }
@@ -407,7 +439,12 @@ object DownloadsRepository {
         activeHandles[item.id] = handle
     }
 
-    private fun mutateItem(downloadId: String, transform: (DownloadItem) -> DownloadItem) {
+    private fun mutateItem(
+        downloadId: String,
+        shouldPersist: Boolean = true,
+        notifyLiveStatus: Boolean = true,
+        transform: (DownloadItem) -> DownloadItem,
+    ) {
         var changed = false
         val updated = _uiState.value.items.map { item ->
             if (item.id == downloadId) {
@@ -419,8 +456,10 @@ object DownloadsRepository {
         }
 
         if (changed) {
-            publish(updated)
-            persist()
+            publish(updated, notifyLiveStatus = notifyLiveStatus)
+            if (shouldPersist) {
+                persist()
+            }
         }
     }
 
@@ -431,7 +470,7 @@ object DownloadsRepository {
         publish(updated)
     }
 
-    private fun publish(items: List<DownloadItem>) {
+    private fun publish(items: List<DownloadItem>, notifyLiveStatus: Boolean = true) {
         val previousStatuses = _uiState.value.items.associate { it.id to it.status }
         if (items.any { it.status == DownloadStatus.Completed && previousStatuses[it.id].let { status -> status != null && status != DownloadStatus.Completed } }) {
             _hasUnseenCompleted.value = true
@@ -439,7 +478,9 @@ object DownloadsRepository {
         _uiState.value = DownloadsUiState(
             items = items,
         )
-        notifyLiveStatusPlatform()
+        if (notifyLiveStatus) {
+            notifyLiveStatusPlatform()
+        }
     }
 
     private fun notifyLiveStatusPlatform() {

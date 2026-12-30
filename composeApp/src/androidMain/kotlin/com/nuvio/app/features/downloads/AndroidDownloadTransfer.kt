@@ -1,5 +1,6 @@
 package com.nuvio.app.features.downloads
 
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -10,10 +11,22 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
+internal const val DOWNLOAD_BUFFER_BYTES = 128 * 1024
+private const val DOWNLOAD_PROGRESS_INTERVAL_NANOS = 250_000_000L
+
 internal val downloadHttpClient = OkHttpClient.Builder()
+    .dispatcher(
+        Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 16
+        }
+    )
+    .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
     .connectTimeout(60, TimeUnit.SECONDS)
     .readTimeout(60, TimeUnit.SECONDS)
     .writeTimeout(60, TimeUnit.SECONDS)
@@ -77,18 +90,37 @@ internal suspend fun transferAndroidDownload(
                     onHeaders(totalBytes, responseValidator)
                     var downloaded = startingBytes
                     onProgress(downloaded, totalBytes)
+                    var lastProgressNanos = System.nanoTime()
+                    var lastFlushNanos = 0L
                     body.byteStream().use { input ->
-                        FileOutputStream(partial, resumed && offset > 0L).use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                ensureActive()
-                                val size = input.read(buffer)
-                                if (size == -1) break
-                                output.write(buffer, 0, size)
-                                downloaded += size
+                        FileOutputStream(partial, resumed && offset > 0L).use { rawOutput ->
+                            val output = BufferedOutputStream(rawOutput, DOWNLOAD_BUFFER_BYTES)
+                            try {
+                                val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
+                                while (true) {
+                                    ensureActive()
+                                    val size = input.read(buffer)
+                                    if (size == -1) break
+                                    output.write(buffer, 0, size)
+                                    downloaded += size
+                                    val now = System.nanoTime()
+                                    if (lastFlushNanos == 0L || now - lastFlushNanos >= DOWNLOAD_PROGRESS_INTERVAL_NANOS) {
+                                        output.flush()
+                                        lastFlushNanos = now
+                                    }
+                                    if (now - lastProgressNanos >= DOWNLOAD_PROGRESS_INTERVAL_NANOS ||
+                                        (totalBytes != null && downloaded == totalBytes)
+                                    ) {
+                                        lastProgressNanos = now
+                                        onProgress(downloaded, totalBytes)
+                                    }
+                                }
+                                output.flush()
+                                rawOutput.fd.sync()
                                 onProgress(downloaded, totalBytes)
+                            } finally {
+                                runCatching { output.flush() }
                             }
-                            output.fd.sync()
                         }
                     }
                     ensureActive()
