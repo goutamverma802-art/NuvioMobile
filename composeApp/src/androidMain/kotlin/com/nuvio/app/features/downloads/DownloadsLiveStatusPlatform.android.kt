@@ -22,8 +22,13 @@ internal actual object DownloadsLiveStatusPlatform {
     private const val notificationsPrefName = "nuvio_download_live_notifications"
     private const val trackedDownloadIdsKey = "tracked_download_ids"
 
+    private const val notificationThrottleMs = 1_000L
+    private val stateLock = Any()
     private var appContext: Context? = null
     private val lastRenderStateById = mutableMapOf<String, RenderState>()
+    private val lastNotificationAtById = mutableMapOf<String, Long>()
+    private val lastTransferStatusById = mutableMapOf<String, DownloadStatus>()
+    private val lastTransferNotificationAtById = mutableMapOf<String, Long>()
 
     fun initialize(context: Context) {
         appContext = context.applicationContext
@@ -46,6 +51,7 @@ internal actual object DownloadsLiveStatusPlatform {
                 item.status == DownloadStatus.Failed
         }
         val managedIds = DownloadsPlatformDownloader.managedTransfers().map { it.item.id }.toSet()
+        val nowMs = System.currentTimeMillis()
 
         val trackedNow = managedIds.toMutableSet()
         activeItems.filterNot { it.id in managedIds }.forEach { item ->
@@ -57,21 +63,34 @@ internal actual object DownloadsLiveStatusPlatform {
                 errorMessage = item.errorMessage,
             )
 
-            val existingState = lastRenderStateById[item.id]
-            if (existingState == renderState) {
+            val shouldSkip = synchronized(stateLock) {
+                val existingState = lastRenderStateById[item.id]
+                val statusChanged = existingState?.status != item.status
+                val lastNotifiedAt = lastNotificationAtById[item.id] ?: 0L
+                val skip = existingState == renderState ||
+                    (item.status == DownloadStatus.Downloading && !statusChanged && nowMs - lastNotifiedAt < notificationThrottleMs)
+                if (!skip) {
+                    lastRenderStateById[item.id] = renderState
+                    lastNotificationAtById[item.id] = nowMs
+                }
+                skip
+            }
+            if (shouldSkip) {
                 trackedNow += item.id
                 return@forEach
             }
 
             manager.notify(notificationId(item.id), buildNotification(context, item))
-            lastRenderStateById[item.id] = renderState
             trackedNow += item.id
         }
 
         val staleIds = trackedBefore - trackedNow
         staleIds.forEach { downloadId ->
             manager.cancel(notificationId(downloadId))
-            lastRenderStateById.remove(downloadId)
+            synchronized(stateLock) {
+                lastRenderStateById.remove(downloadId)
+                lastNotificationAtById.remove(downloadId)
+            }
         }
 
         preferences(context)
@@ -85,9 +104,25 @@ internal actual object DownloadsLiveStatusPlatform {
         if (!canPostNotifications(context)) return
         val manager = NotificationManagerCompat.from(context)
         if (item.status == DownloadStatus.Completed) {
+            synchronized(stateLock) {
+                lastTransferStatusById.remove(item.id)
+                lastTransferNotificationAtById.remove(item.id)
+            }
             removeNotification(item.id)
         } else {
             val active = item.status == DownloadStatus.Downloading
+            val nowMs = System.currentTimeMillis()
+            val shouldSkip = synchronized(stateLock) {
+                val previousStatus = lastTransferStatusById[item.id]
+                val lastNotifiedAt = lastTransferNotificationAtById[item.id] ?: 0L
+                val skip = active && previousStatus == DownloadStatus.Downloading && nowMs - lastNotifiedAt < notificationThrottleMs
+                if (!skip) {
+                    lastTransferStatusById[item.id] = item.status
+                    lastTransferNotificationAtById[item.id] = nowMs
+                }
+                skip
+            }
+            if (shouldSkip) return
             manager.cancel(notificationId(if (active) "inactive:${item.id}" else item.id))
             manager.notify(notificationId(if (active) item.id else "inactive:${item.id}"), buildNotification(context, item))
         }

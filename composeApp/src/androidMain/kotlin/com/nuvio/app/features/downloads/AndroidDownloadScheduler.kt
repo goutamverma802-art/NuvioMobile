@@ -154,18 +154,28 @@ internal class AndroidDownloadScheduler(val context: Context) {
             DownloadSubtitles.prepare(transfer.item, destination.toURI().toString())
             currentCoroutineContext().ensureActive()
             if (!isActive(transfer)) return@withLock false
-            var lastProgressAt = 0L
+            var lastUiProgressAt = 0L
+            var lastPersistAt = 0L
             val onHeaders = { total: Long?, validator: String? ->
-                updateActive(transfer) { it.copy(validator = validator, item = it.item.copy(totalBytes = total)) }
+                updateActive(transfer, persist = true) { it.copy(validator = validator, item = it.item.copy(totalBytes = total)) }
                 Unit
             }
             val onTransferProgress = { bytes: Long, total: Long? ->
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastProgressAt >= 1_000L || bytes == total) {
-                    lastProgressAt = now
-                    updateActive(transfer) {
+                val isFinal = total != null && bytes == total
+                val shouldPersist = isFinal || now - lastPersistAt >= PERSIST_INTERVAL_MS
+                val shouldEmitUi = shouldPersist || now - lastUiProgressAt >= UI_PROGRESS_INTERVAL_MS
+                if (shouldPersist) {
+                    lastPersistAt = now
+                    lastUiProgressAt = now
+                    updateActive(transfer, persist = true) {
                         it.copy(item = it.item.copy(downloadedBytes = bytes, totalBytes = total))
                     }?.let(onProgress)
+                } else if (shouldEmitUi) {
+                    lastUiProgressAt = now
+                    updateActive(transfer, persist = false) {
+                        it.copy(item = it.item.copy(downloadedBytes = bytes, totalBytes = total))
+                    }
                 }
             }
             val torrentSource = transfer.item.torrentSource
@@ -233,8 +243,9 @@ internal class AndroidDownloadScheduler(val context: Context) {
 
     private fun updateActive(
         transfer: AndroidDownloadTransfer,
+        persist: Boolean = true,
         update: (AndroidDownloadTransfer) -> AndroidDownloadTransfer,
-    ): AndroidDownloadTransfer? = store.update(transfer.item.fileName, transfer.generation) {
+    ): AndroidDownloadTransfer? = store.update(transfer.item.fileName, transfer.generation, persist = persist) {
         if (it.item.status == DownloadStatus.Downloading) {
             update(it).let { changed -> changed.copy(item = changed.item.copy(updatedAtEpochMs = System.currentTimeMillis())) }
         } else it
@@ -247,6 +258,8 @@ internal class AndroidDownloadScheduler(val context: Context) {
         const val FILE_NAME = "download_file_name"
         const val GENERATION = "download_generation"
         const val JOB_NAMESPACE = "nuvio-downloads"
+        private const val UI_PROGRESS_INTERVAL_MS = 250L
+        private const val PERSIST_INTERVAL_MS = 1_000L
     }
 }
 
