@@ -46,7 +46,13 @@ jobs:
       - name: Build fullRelease APKs
         run: |
           set -o pipefail
-          ./gradlew :androidApp:assembleFullRelease -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore --stacktrace 2>&1 | tee /tmp/build.log
+          ./gradlew :androidApp:assembleFullRelease \
+            -Pnuvio.android.distribution=full \
+            -Pnuvio.ios.distribution=appstore \
+            -PreleaseMinifyEnabled=false \
+            -Dorg.gradle.jvmargs="-Xmx6144M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=1024m" \
+            -Dkotlin.daemon.jvmargs="-Xmx3072M" \
+            --no-daemon --stacktrace 2>&1 | tee /tmp/build.log
 
       - name: Post failure log tail
         if: failure()
